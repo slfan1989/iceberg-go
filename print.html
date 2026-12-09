@@ -693,6 +693,9 @@ SDK default credential chain.</p>
 <tr><td><code>client.region</code></td><td>AWS region override.</td></tr>
 </tbody></table>
 </div>
+<p><code>NewCatalog</code> accepts <code>WithClientOptions</code> to configure the AWS SDK DynamoDB
+client and <code>WithIORegistry(registry *io.Registry)</code> to use a catalog-scoped
+FileIO registry.</p>
 <p>Use separate backing tables for separate logical catalogs. See the
 <a href="https://github.com/apache/iceberg-go/blob/main/catalog/dynamodb/README.md">DynamoDB catalog guide</a>
 for namespace rules and coordination with other Iceberg clients.</p>
@@ -865,10 +868,11 @@ if err := registry.Register(&quot;myfs&quot;, myFactory); err != nil {
 fs, err := registry.LoadFS(ctx, props, &quot;myfs://bucket/key&quot;)
 </code></pre>
 <p><code>io.NewRegistry()</code> copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. <code>registry.Clone()</code> makes an isolated copy of another registry. <code>registry.Names()</code> lists the schemes registered in that instance. <code>registry.LoadFSFunc()</code> is the lazy factory equivalent. Global <code>io.LoadFS()</code> and <code>io.LoadFSFunc()</code> continue using the default registry.</p>
-<p>For DynamoDB, pass <code>catalog.WithIORegistry(registry)</code> to <code>catalog.Load</code> or
-<code>(*catalog.Registry).Load</code> to select FileIO. Glue, Hadoop, Hive, REST, and SQL
-accept the same load option and also provide their own <code>WithIORegistry</code> option
-in <code>NewCatalog</code>. View metadata helpers accept <code>view.WithIORegistry(registry)</code>.</p>
+<p>Pass <code>catalog.WithIORegistry(registry)</code> to <code>catalog.Load</code> or
+<code>(*catalog.Registry).Load</code> for any built-in catalog, or pass each catalog's
+<code>WithIORegistry(registry)</code> option directly to <code>NewCatalog</code> in DynamoDB, Glue,
+Hadoop, Hive, REST, or SQL. View metadata helpers accept
+<code>view.WithIORegistry(registry)</code>.</p>
 <p>Omitting the option or passing nil uses the global registry. An empty
 non-nil registry has no registered schemes. A custom factory must implement
 <code>catalog.IORegistryRegistrar</code> to receive a non-nil scoped registry. Otherwise the
@@ -3359,6 +3363,9 @@ make integration-external-rest
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong><code>UpdateSchema.AddColumn</code> rejects required <code>list</code>, <code>map</code>, and <code>struct</code> columns unless incompatible changes are allowed.</strong> Adding a required <code>list</code>, <code>map</code>, or <code>struct</code> column without <code>allowIncompatibleChanges</code> used to succeed and now fails, matching primitive columns and the Iceberg specification. To keep the previous behavior, pass <code>allowIncompatibleChanges</code> as <code>true</code> (to <code>Transaction.UpdateSchema</code> or <code>table.NewUpdateSchema</code>), or add the column as optional (<code>required=false</code>).</p>
+</li>
+<li>
 <p><strong>CLI timestamps now include milliseconds.</strong> <code>iceberg snapshots</code> (<code>TIMESTAMP</code>, <code>.snapshots[].timestamp</code>), <code>iceberg expire-snapshots</code> (<code>TIMESTAMP</code>, <code>.expired_snapshots[].timestamp</code>), and <code>iceberg info</code> (<code>Last updated:</code>, <code>.last_updated</code>) now format UTC timestamps with three fractional digits (<code>2006-01-02T15:04:05.000Z</code>, including <code>.000Z</code> on whole seconds) instead of whole-second RFC 3339 (<code>2006-01-02T15:04:05Z</code>). Scripts using whole-second parsers now fail, notably <code>jq</code>'s <code>fromdate</code> and <code>fromdateiso8601</code> (which only accept <code>%Y-%m-%dT%H:%M:%SZ</code>). To migrate in <code>jq</code>, strip fractional seconds first with <code>sub(&quot;\\.[0-9]+Z$&quot;; &quot;Z&quot;) | fromdate</code> (or <code>fromdateiso8601</code>), which truncates milliseconds and still accepts older whole-second output. <code>iceberg rollback --timestamp</code> accepts this format. The <code>Last updated</code> field in the text output of <code>iceberg describe</code> now also uses this UTC format. The JSON metadata field <code>last-updated-ms</code> contains an integer count of milliseconds since the Unix epoch.</p>
 </li>
 <li>
@@ -3384,6 +3391,15 @@ make integration-external-rest
 </li>
 <li>
 <p><strong><code>AddDataFiles</code> and <code>AddDataFilesByPath</code> no longer add a file twice on retry.</strong> When a commit retry finds that a concurrent commit already added one of the same paths, the commit now fails with <code>table.ErrDuplicateDataFiles</code>, which also matches <code>table.ErrTransactionUnusable</code>. Previously, the retry added the file a second time and scans returned its rows twice. With <code>WithoutDuplicateCheck</code> or <code>ignoreDuplicates=true</code>, the retry still adds the file again, as before.</p>
+</li>
+<li>
+<p><strong>Partition inference rejects Parquet files with both nulls and values in a partition source.</strong> In every metrics mode, including <code>full</code>, <code>AddDataFilesByPath</code> and <code>FileToDataFile</code> now return an error wrapping <code>iceberg.ErrInvalidArgument</code> when the footer shows that the source column of an order-preserving partition field, such as an identity or <code>day</code> partition, has both null and non-null values. Previously, the import succeeded and recorded the partition from the non-null bounds, so an <code>IS NULL</code> filter could skip the file's null rows. Import jobs that add such files will start failing; split each file so that it holds a single partition.</p>
+</li>
+<li>
+<p><strong>Partitions are inferred for <code>none</code> and <code>counts</code> partition sources.</strong> When the source column of an order-preserving partition field uses the <code>none</code> or <code>counts</code> metrics mode, <code>AddDataFilesByPath</code> and <code>FileToDataFile</code> now infer the partition from the Parquet footer bounds instead of recording a null partition. The bounds are used only for inference; the manifest still gets only the metrics that mode allows. If the footer bounds for that column are incomplete, the import returns an error wrapping <code>iceberg.ErrInvalidArgument</code>; supply the partition with <code>WithAddDataFilesByPathPartitionValues</code> or <code>WithFilePartitionValues</code>.</p>
+</li>
+<li>
+<p><strong>Orphan cleanup requires complete snapshot history.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, dry runs, and <code>iceberg clean-orphan-files</code> now reject tables loaded with REST <code>snapshot-loading-mode=refs</code>, returning an error wrapping <code>table.ErrInvalidOperation</code>. Configure the REST catalog with <code>snapshot-loading-mode=all</code> (or omit it) and reload the table; a server override that forces <code>refs</code> prevents cleanup through that catalog. <code>maintenance.PurgeFiles</code> is unaffected.</p>
 </li>
 <li>
 <p><strong>Orphan cleanup requires complete snapshot history.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, dry runs, and <code>iceberg clean-orphan-files</code> now reject tables loaded with REST <code>snapshot-loading-mode=refs</code>, returning an error wrapping <code>table.ErrInvalidOperation</code>. Configure the REST catalog with <code>snapshot-loading-mode=all</code> (or omit it) and reload the table, or load it with <code>LoadTableWithFullSnapshotHistory</code>; refreshes keep that load complete, so cleanup works even when a server override forces <code>refs</code>. <code>iceberg clean-orphan-files</code> loads REST tables with full snapshot history. <code>maintenance.PurgeFiles</code> is unaffected.</p>
@@ -3414,7 +3430,16 @@ make integration-external-rest
 <p><strong>Third-party types in the exported API follow iceberg-go's major version.</strong> At v1, the exported API still uses arrow-go v18 (<code>table</code>, <code>table/inspect</code>, and the decimal and variant types), <code>aws.Config</code>, <code>oauth2.TokenSource</code>, the gocloud.dev <code>*blob.Bucket</code> in <code>blobfs.New</code>, the OpenTelemetry <code>metric.Meter</code>, and the gohive Thrift structs in <code>hive.HiveClient</code>. If any of them has to move to a new major version, iceberg-go moves to a new major version too. <code>golang.org/x/oauth2</code> and gocloud.dev are still pre-v1, and a breaking change there is treated the same way.</p>
 </li>
 <li>
+<p><strong>Date, time and timestamp defaults are written as ISO-8601 strings.</strong> Metadata JSON now holds <code>initial-default</code> and <code>write-default</code> for <code>date</code>, <code>time</code>, <code>timestamp</code>, <code>timestamptz</code>, <code>timestamp_ns</code> and <code>timestamptz_ns</code> columns in the spec's single-value form, such as <code>&quot;2017-11-16&quot;</code> or <code>&quot;2017-11-16T22:31:08.123456+00:00&quot;</code>, instead of a number of days or microseconds. Java Iceberg rejects the number, so tables with such a default written by older iceberg-go releases fail to load there. Scans now read the string form, as written by Java; older iceberg-go releases fail to scan a table with such a default once it is written by this version. Numeric defaults in existing metadata still read as before, now exactly for nanosecond timestamps, and are rewritten as strings with the next metadata write. Writing a date or timestamp default outside the years 0000 to 9999, or a time default outside a single day, now fails, since it has no string form that reads back. <code>NewSchema</code>, <code>NewSchemaWithIdentifiers</code> and <code>UpdateSchema.AddColumn</code> (through <code>Apply()</code>) store these defaults as the same strings, as they already do for binary and fixed defaults, so a field read back from a schema holds a <code>string</code> rather than an <code>iceberg.Date</code> or <code>iceberg.Timestamp</code>, and equals the field read back from metadata. Code that type-asserts these defaults must parse the string instead, for example with <code>iceberg.NewLiteral(s).To(field.Type)</code>.</p>
+</li>
+<li>
 <p><strong>Writes reject nulls in required fields.</strong> <code>Append</code>, <code>AppendTable</code>, <code>Overwrite</code>, <code>WriteRecords</code>, copy-on-write <code>Delete</code>, <code>RewriteDataFiles</code> and equality delete writes now return an error wrapping <code>iceberg.ErrInvalidArgument</code> when a required field holds a null under non-null parents. Before, the null was written as the type's zero value, such as <code>0</code> or <code>&quot;&quot;</code>, and the file metrics reported no nulls. Nullable Arrow fields that hold no nulls are still accepted. A rewrite also fails when it reads a file that holds nulls in a column made required later with <code>allowIncompatibleChanges</code>. Make that column optional again before rewriting such files.</p>
+</li>
+<li>
+<p><strong>Parquet files with only some field IDs are read by ID only.</strong> A scan now resolves a data file by its field IDs when any field at any depth has one, and does not apply <code>schema.name-mapping.default</code> to it. A field without an ID, a list without an element ID and a map without a key or value ID are treated as not present in the file, together with everything nested in them, so they read as null unless the partition value or an <code>initial-default</code> applies. Previously, once a projected field had no ID, the projection was resolved through the name mapping, and a list or map without child IDs failed the scan with <code>ErrInvalidSchema</code>. <code>AddDataFilesByPath</code> now returns <code>ErrInvalidSchema</code> for such a file. Files with all field IDs or with none are read and added as before. Equality delete files are resolved the same way, so a scan fails when the equality column of such a delete file has no field ID. Two effects apply to tables that already contain such data files. Files added by path before this change keep their name-keyed column metrics, so a predicate such as <code>col IS NULL</code> can prune a file on its &quot;no nulls&quot; statistics while an unfiltered scan reads that column as null; removing and re-adding those files, or rewriting them, makes the two agree. A copy-on-write delete or a compaction of such a file now writes the absent columns as null, where the name mapping used to carry their values over, and that cannot be undone. To keep those values, rewrite the files with complete field IDs before the next rewrite.</p>
+</li>
+<li>
+<p><strong>Scans read nanosecond file timestamps into microsecond columns.</strong> A <code>timestamp</code> or <code>timestamptz</code> column backed by nanosecond values in the file, such as Spark's INT96 timestamps in imported files, is now read on every format version, floored to the microsecond, as Java reads INT96. Before, the scan failed with <code>cannot promote timestamptz_ns to timestamptz</code>. Row filters and deletes compare the floored value, so <code>ts = v</code> matches a row the scan returns as <code>v</code>. Columns declared as <code>timestamp_ns</code> or <code>timestamptz_ns</code> are read unchanged. An INT96 column under a <code>timestamp</code> (without zone) column still fails, because arrow-go reads INT96 as UTC.</p>
 </li>
 </ul>
 <h3 id="v080-compatibility-notes"><a class="header" href="#v080-compatibility-notes">v0.8.0 compatibility notes</a></h3>
